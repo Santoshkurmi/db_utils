@@ -1,0 +1,149 @@
+#!/bin/bash
+set -euo pipefail
+
+# ===== CONFIGURATION =====
+REMOTE_USER=""
+REMOTE_HOST=""
+REMOTE_PORT=2017
+LOCAL_DB="local_database_name"
+LOCAL_DB_USER="root"
+LOCAL_DB_PASS="local_db_password"
+
+RED="\e[31m"
+GREEN="\e[32m"
+YELLOW="\e[33m"
+CYAN="\e[36m"
+RESET="\e[0m"
+
+alias mysql=/opt/lammp/bin/mysql
+# ===== CHECK REQUIRED TOOLS =====
+for cmd in pv gzip ssh fzf; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "❌ Missing required command: $cmd"
+    exit 1
+  fi
+done
+
+# ===== FUNCTION: Select project =====
+select_project() {
+  # echo "📂 Fetching project list from server..."
+  ssh -p "$REMOTE_PORT" "${REMOTE_USER}@${REMOTE_HOST}" \
+    "find /var/www/html -mindepth 1 -maxdepth 1 -type d -printf '%f\n'" \
+    | fzf --prompt="Select Laravel Project: " --height=40% --reverse
+}
+
+# ===== FUNCTION: Get DB credentials from .env =====
+# get_remote_db_credentials() {
+#   local project="$1"
+#   ssh -p "$REMOTE_PORT" "${REMOTE_USER}@${REMOTE_HOST}" \
+#     "grep -E '^(DB_DATABASE|DB_USERNAME|DB_PASSWORD)=' /var/www/html/${project}/.env" \
+#     | sed 's/\r//' \
+#     | sed 's/^DB_//' \
+#     | sed 's/^[A-Z_]*=//; s/^\"//; s/\"$//'
+# }
+
+get_remote_db_credentials() {
+  local project="$1"
+  ssh -p "$REMOTE_PORT" "${REMOTE_USER}@${REMOTE_HOST}" \
+    "grep -E '^(DB_DATABASE|DB_USERNAME|DB_PASSWORD)=' /var/www/html/${project}/.env" \
+    | sed 's/\r//' \
+    | sed -E 's/^([A-Z_]+)=\s*\"?([^\"]*)\"?$/\1=\2/'
+}
+
+# ===== FUNCTION: Dump and transfer DB =====
+dump_and_transfer_db() {
+  local db_name="$1"
+  local db_user="$2"
+  local db_pass="$3"
+  echo -e "\n${YELLOW}[1/2] Dumping and transferring '${db_name}' database ${RESET}"
+  ssh -p "$REMOTE_PORT" "${REMOTE_USER}@${REMOTE_HOST}" \
+    "mysqldump --single-transaction --quick -u\"${db_user}\" --password='${db_pass}' \"${db_name}\" 2>/dev/null | gzip" \
+    | pv > "$db_name.backup.sql.gz"
+}
+
+# ===== FUNCTION: Restore to local DB =====
+restore_local_db() {
+  local dbname=""
+  local dbname_main="$1"
+  local answer=""
+
+
+  while true; do
+    # echo -e "${CYAN}Enter the local database name to restore into:${RESET}"
+    # read -r dbname
+    read -rp $'\e[36mEnter the local database name to restore into: \e[0m' dbname
+
+  if [[ -n "$dbname" ]]; then
+    echo 
+    else
+      echo -e "\e[31mPlease enter a database name (cannot be empty).\e[0m"
+      continue
+    fi
+
+    # Check if DB exists
+    if mysql -u"${LOCAL_DB_USER}" -e "USE \`${dbname}\`;" 2>/dev/null; then
+      echo -e "${YELLOW}Database '${dbname}' already exists.${RESET}"
+      while true; do
+        read -rp "${YELLOW}Do you want to overwrite it? This will DROP the database! (y/n): ${RESET}" answer
+
+        case $answer in
+          [Yy]* )
+            echo -e "${RED}Dropping and recreating database '${dbname}'...${RESET}"
+            mysql -u"${LOCAL_DB_USER}" -e "DROP DATABASE IF EXISTS \`${dbname}\`; CREATE DATABASE \`${dbname}\`;"
+            break
+            ;;
+          [Nn]* )
+            echo -e "${CYAN}Please enter a different database name.${RESET}"
+            dbname=""
+            break
+            ;;
+          * )
+            echo -e "${RED}Please answer yes (y) or no (n).${RESET}"
+            ;;
+        esac
+      done
+      # If user chose no overwrite, dbname reset and loop repeats to ask again
+      [[ -z "$dbname" ]] && continue
+      break
+    else
+      echo -e "${GREEN}Database '${dbname}' does not exist. Creating...${RESET}"
+      mysql -u"${LOCAL_DB_USER}" -e "CREATE DATABASE \`${dbname}\`;"
+      break
+    fi
+  done
+
+  echo -e "${YELLOW}[2/2] Restoring backup to database '${dbname}'...${RESET}"
+  pv $dbname_main.backup.sql.gz | gunzip | mysql -u"${LOCAL_DB_USER}" "${dbname}"
+
+  if [ $? -eq 0 ]; then
+    echo -e "${GREEN}🎉 Restore completed successfully!${RESET}"
+  else
+    echo -e "${RED}❌ Restore failed. Please check the error messages above.${RESET}"
+  fi
+}
+
+
+# ===== MAIN SCRIPT FLOW =====
+project=$(select_project)
+if [ -z "$project" ]; then
+  echo -e "${RED}❌ No project selected. Exiting.${RESET}"
+  exit 1
+fi
+
+echo -e "${GREEN}✅ Selected project: $project ${RESET}"
+
+env_vars=$(get_remote_db_credentials "$project")
+
+REMOTE_DB=$(echo "$env_vars" | grep "^DB_DATABASE=" | cut -d= -f2-)
+REMOTE_DB_USER=$(echo "$env_vars" | grep "^DB_USERNAME=" | cut -d= -f2-)
+REMOTE_DB_PASS=$(echo "$env_vars" | grep "^DB_PASSWORD=" | cut -d= -f2-)
+
+
+
+if [ -z "$REMOTE_DB" ] || [ -z "$REMOTE_DB_USER" ] || [ -z "$REMOTE_DB_PASS" ]; then
+  echo -e "${RED}❌ Failed to extract DB credentials from .env${RESET}"
+  exit 1
+fi
+
+dump_and_transfer_db "$REMOTE_DB" "$REMOTE_DB_USER" "$REMOTE_DB_PASS"
+restore_local_db "$REMOTE_DB"
