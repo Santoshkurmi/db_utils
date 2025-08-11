@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/bash
 set -euo pipefail
 
 # ===== CONFIGURATION =====
@@ -7,7 +7,7 @@ REMOTE_HOST=""
 REMOTE_PORT=2017
 LOCAL_DB="local_database_name"
 LOCAL_DB_USER="root"
-LOCAL_DB_PASS="local_db_password"
+LOCAL_DB_PASS="" # it is not set
 
 RED="\e[31m"
 GREEN="\e[32m"
@@ -84,7 +84,7 @@ restore_local_db() {
     if mysql -u"${LOCAL_DB_USER}" -e "USE \`${dbname}\`;" 2>/dev/null; then
       echo -e "${YELLOW}Database '${dbname}' already exists.${RESET}"
       while true; do
-        read -rp "${YELLOW}Do you want to overwrite it? This will DROP the database! (y/n): ${RESET}" answer
+        read -rp $'\e[36mDo you want to overwrite it? This will DROP the database! (y/n): \e[0m' answer
 
         case $answer in
           [Yy]* )
